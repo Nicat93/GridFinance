@@ -25,7 +25,7 @@ import { calculateCurrentBalance } from './services/financialState';
 import { calculateProjectedBalance, getApproximateUnpaidExpenseOccurrences } from './services/projectedBalance';
 import { LogicalClock, mergeLocalSnapshots, persistMergedSnapshot, readLocalSnapshot } from './services/localState';
 import { evaluateArithmetic } from './services/safeArithmetic';
-import { createAppliedTransaction, createExactTransactionFromPlan, createPartialTransaction, createPlannedPlan, createSkippedTransaction, getPlanRemaining, getPlanSpent, getProjectedPlanOccurrences } from './services/plannedPayments';
+import { createAppliedTransaction, createExactTransactionFromPlan, createPartialTransaction, createPlannedPlan, createSkippedTransaction, getPlanRemaining, getMovedPlanAmounts, getPlanSpent, getProjectedPlanOccurrences } from './services/plannedPayments';
 import { SyncWorkTracker } from './services/syncWorkTracker';
 
 // --- Utility Functions ---
@@ -1020,20 +1020,27 @@ export default function App() {
       } else if (action === 'move') {
           const plan = plans.find(p => p.id === planId);
           if (plan) {
+              // Partial spends stay with the old occurrence (already in Current); move only what's left.
+              const moved = getMovedPlanAmounts(plan, transactions);
+              const newDateStr = targetDate.getFullYear() + '-' + String(targetDate.getMonth() + 1).padStart(2, '0') + '-' + String(targetDate.getDate()).padStart(2, '0');
               if (plan.frequency === Frequency.ONE_TIME) {
-                  const newDateStr = targetDate.getFullYear() + '-' + String(targetDate.getMonth() + 1).padStart(2, '0') + '-' + String(targetDate.getDate()).padStart(2, '0');
-                  setPlans(prev => prev.map(p => p.id === planId ? { ...p, startDate: newDateStr, lastModified: now } : p));
+                  if (!moved) deletePlan(planId);
+                  else setPlans(prev => prev.map(p => {
+                      if (p.id !== planId) return p;
+                      const { approximateUpperAmount: _previousMax, ...rest } = p;
+                      return { ...rest, ...moved, startDate: newDateStr, lastModified: now };
+                  }));
               } else {
                   setPlans(prev => prev.map(p => p.id === planId ? { ...p, occurrencesGenerated: p.occurrencesGenerated + 1, lastModified: now } : p));
-                  const newDateStr = targetDate.getFullYear() + '-' + String(targetDate.getMonth() + 1).padStart(2, '0') + '-' + String(targetDate.getDate()).padStart(2, '0');
-                  const newPlan: RecurringPlan = {
-                      id: generateId(), description: plan.description, amount: plan.amount, type: plan.type,
-                      ...(plan.approximateUpperAmount === undefined ? {} : { approximateUpperAmount: plan.approximateUpperAmount }),
-                      frequency: Frequency.ONE_TIME, startDate: newDateStr, occurrencesGenerated: 0, tags: plan.tags,
-                      createdAt: now,
-                      lastModified: now
-                  };
-                  setPlans(prev => [...prev, newPlan]);
+                  if (moved) {
+                      const newPlan: RecurringPlan = {
+                          id: generateId(), description: plan.description, ...moved, type: plan.type,
+                          frequency: Frequency.ONE_TIME, startDate: newDateStr, occurrencesGenerated: 0, tags: plan.tags,
+                          createdAt: now,
+                          lastModified: now
+                      };
+                      setPlans(prev => [...prev, newPlan]);
+                  }
               }
           }
       }

@@ -123,6 +123,20 @@ export const getPlanRemaining = (plan: RecurringPlan, spent: number): { amount: 
   ...(plan.approximateUpperAmount === undefined ? {} : { approximateUpperAmount: Math.max(0, plan.approximateUpperAmount - spent) }),
 });
 
+/**
+ * Amounts a moved occurrence carries to its new date. Moving re-dates (one-time) or advances (recurring) the plan,
+ * which unlinks earlier partial spends, so carry only what's left. Null when nothing is left to move.
+ */
+export const getMovedPlanAmounts = (
+  plan: RecurringPlan,
+  transactions: Transaction[],
+): { amount: number; approximateUpperAmount?: number } | null => {
+  const spent = getPlanSpent(plan, transactions);
+  const left = spent > 0 ? getPlanRemaining(plan, spent) : plan;
+  if (left.amount <= 0 && (left.approximateUpperAmount ?? 0) <= 0) return null;
+  return { amount: left.amount, ...(left.approximateUpperAmount === undefined ? {} : { approximateUpperAmount: left.approximateUpperAmount }) };
+};
+
 /** Plan occurrences in an inclusive date range; the next occurrence projects only what partial spends left of it. */
 export const getProjectedPlanOccurrences = (
   plan: RecurringPlan,

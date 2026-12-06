@@ -28,7 +28,7 @@ const { calculateCurrentBalance } = loadTypeScript('services/financialState.ts')
 const { calculateProjectedBalance } = loadTypeScript('services/projectedBalance.ts');
 const {
   createAppliedTransaction, createPartialTransaction, createSkippedTransaction,
-  getPlanRemaining, getPlanSpent, getProjectedPlanOccurrences,
+  getMovedPlanAmounts, getPlanRemaining, getPlanSpent, getProjectedPlanOccurrences,
 } = loadTypeScript('services/plannedPayments.ts');
 const { getRecurringOccurrenceId } = loadTypeScript('services/recurrence.ts');
 
@@ -120,4 +120,44 @@ test('partial fields survive backup import and are validated', () => {
   assert.equal(backup.transactions[0].partialDueDate, '2026-11-01');
   assert.throws(() => validateBackup({ transactions: [{ ...tx, partialDueDate: '2026-13-40' }], plans: [], cycleStartDay: 1 }));
   assert.throws(() => validateBackup({ transactions: [{ ...tx, partialDueDate: undefined }], plans: [], cycleStartDay: 1 }));
+});
+
+test('a moved plan carries the full amount when nothing was spent', () => {
+  assert.deepEqual(getMovedPlanAmounts(plan(), []), { amount: 100 });
+  assert.deepEqual(getMovedPlanAmounts(plan({ amount: 50, approximateUpperAmount: 70 }), []), { amount: 50, approximateUpperAmount: 70 });
+});
+
+test('a moved plan carries only what is left after partial spends', () => {
+  const p = plan();
+  assert.deepEqual(getMovedPlanAmounts(p, [spend(p, 's1', 30), spend(p, 's2', 10)]), { amount: 60 });
+  const ranged = plan({ amount: 50, approximateUpperAmount: 70 });
+  assert.deepEqual(getMovedPlanAmounts(ranged, [spend(ranged, 's1', 60)]), { amount: 0, approximateUpperAmount: 10 });
+});
+
+test('a fully spent plan has nothing left to move', () => {
+  const p = plan();
+  assert.equal(getMovedPlanAmounts(p, [spend(p, 's1', 100)]), null);
+  assert.equal(getMovedPlanAmounts(p, [spend(p, 's1', 140)]), null);
+  const ranged = plan({ amount: 50, approximateUpperAmount: 70 });
+  assert.equal(getMovedPlanAmounts(ranged, [spend(ranged, 's1', 70)]), null);
+});
+
+test('moved occurrences do not count already-spent money again in the next cycle', () => {
+  // One-time: re-dated to the next cycle start with what is left.
+  const once = plan();
+  const onceSpends = [spend(once, 's1', 40)];
+  const movedOnce = { ...once, ...getMovedPlanAmounts(once, onceSpends), startDate: '2026-11-28' };
+  assert.equal(getPlanSpent(movedOnce, onceSpends), 0, 'the re-dated plan no longer matches the old spends');
+  assert.deepEqual(getProjectedPlanOccurrences(movedOnce, '2026-11-28', '2026-12-27', 0).map(o => o.amount), [60]);
+
+  // Recurring: the plan advances and the one-time copy holds what is left.
+  const monthly = plan({ frequency: Frequency.MONTHLY });
+  const monthlySpends = [spend(monthly, 's2', 25)];
+  const copy = plan({ id: 'copy', ...getMovedPlanAmounts(monthly, monthlySpends), startDate: '2026-11-28' });
+  const advanced = { ...monthly, occurrencesGenerated: 1 };
+  const nextCycle = [
+    ...getProjectedPlanOccurrences(copy, '2026-11-28', '2026-12-27', getPlanSpent(copy, monthlySpends)),
+    ...getProjectedPlanOccurrences(advanced, '2026-11-28', '2026-12-27', getPlanSpent(advanced, monthlySpends)),
+  ];
+  assert.deepEqual(nextCycle.map(o => o.amount), [75, 100]);
 });
