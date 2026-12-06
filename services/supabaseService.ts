@@ -222,8 +222,29 @@ export const reconcileImportedBackup = async (config: SyncConfig, backup: Backup
     }
 };
 
+// Postgres rejects an upsert that touches the same (sync_id, id) twice (code 21000).
+// A deterministic ID (e.g. a re-applied recurring occurrence) can exist both as a
+// live record and as an older local tombstone. Keep one row per ID across the given
+// lists: newer updated_at wins; a tie goes to the tombstone, matching local merge.
+const rowBeats = (a: any, b: any) =>
+    (a.updated_at || 0) > (b.updated_at || 0) || ((a.updated_at || 0) === (b.updated_at || 0) && !!a.deleted && !b.deleted);
+
+export const dropSupersededRows = (...lists: any[][]) => {
+    const winners = new Map<string, any>();
+    for (const list of lists) for (const row of list) {
+        const current = winners.get(row.id);
+        if (!current || rowBeats(row, current)) winners.set(row.id, row);
+    }
+    for (const list of lists) {
+        const kept = list.filter(row => winners.get(row.id) === row);
+        list.splice(0, list.length, ...kept);
+    }
+};
+
 // Helper: Batch Upsert to avoid payload size limits
 const batchUpsert = async (table: string, rows: any[]) => {
+    rows = [...rows];
+    dropSupersededRows(rows);
     if (!rows.length) return;
     const BATCH_SIZE = 200; 
     for (let i = 0; i < rows.length; i += BATCH_SIZE) {
@@ -395,7 +416,12 @@ export const pushChanges = async (
     const catDeletes = Object.entries(deletedCategoryIds)
         .filter(([, ts]) => ts > 0)
         .map(([id, ts]) => ({ sync_id: config.syncId, id, data: deletedCategoryNames[id] ? { name: deletedCategoryNames[id] } : {}, updated_at: ts, deleted: true }));
-    
+
+    // One row per ID per table, decided before repair() can re-timestamp rows.
+    dropSupersededRows(txUpserts);
+    dropSupersededRows(planUpserts, planDeletes);
+    dropSupersededRows(catUpserts, catDeletes);
+
     // Calculate Upload Size
     let uploadSizeBytes = 0;
     uploadSizeBytes += getPayloadSize(txUpserts);

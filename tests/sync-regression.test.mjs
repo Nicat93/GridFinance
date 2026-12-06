@@ -562,3 +562,81 @@ test('backup import reconciliation stays local when sync is disabled', async () 
   assert.equal(result.success, true);
   assert.equal(result.backup, backup);
 });
+
+const capturePushRows = async (run) => {
+  const originalFetch = globalThis.fetch;
+  const writes = [];
+  try {
+    globalThis.fetch = async (input, init) => {
+      const auth = authenticatedResponse(input);
+      if (auth) return auth;
+      const request = input instanceof Request ? input : new Request(input, init);
+      const table = new URL(request.url).pathname.split('/').pop();
+      if (request.method !== 'GET') {
+        const body = JSON.parse(await request.clone().text());
+        writes.push({ table, rows: Array.isArray(body) ? body : [body] });
+      }
+      return new Response('[]', { status: request.method === 'GET' ? 200 : 201, headers: { 'content-type': 'application/json' } });
+    };
+    service.initSupabase(config.supabaseUrl, config.supabaseKey, config.syncId);
+    const result = await run();
+    assert.equal(result.success, true);
+    for (const write of writes) {
+      const ids = write.rows.map(row => row.id);
+      assert.equal(new Set(ids).size, ids.length, `duplicate IDs in one ${write.table} upsert`);
+    }
+    return writes;
+  } finally {
+    globalThis.fetch = originalFetch;
+    service.initSupabase('', '');
+  }
+};
+
+const rowsFor = (writes, table, id) => writes.filter(write => write.table === table).flatMap(write => write.rows).filter(row => row.id === id);
+
+test('a re-applied occurrence pushes one live row, not its older local tombstone too', async () => {
+  const writes = await capturePushRows(() => service.pushChanges(
+    config, [{ id: 'occ-1', lastModified: 300 }], [], [], {}, 1, 100, {}, { 'occ-1': 200 }, {}));
+  const rows = rowsFor(writes, 'grid_transactions', 'occ-1');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].deleted, false);
+});
+
+test('a newer or equally timed tombstone wins over a live row in one push', async () => {
+  for (const tombstoneTime of [300, 400]) {
+    const writes = await capturePushRows(() => service.pushChanges(
+      config, [{ id: 'tx-1', lastModified: 300 }], [], [], {}, 1, 100, {}, { 'tx-1': tombstoneTime }, {}));
+    const rows = rowsFor(writes, 'grid_transactions', 'tx-1');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].deleted, true);
+  }
+});
+
+test('plans and categories push one row per ID when live and tombstone collide', async () => {
+  const writes = await capturePushRows(() => service.pushChanges(
+    config, [], [{ id: 'plan-1', lastModified: 300 }], [{ id: 'cat-1', name: 'Food', lastModified: 100 }],
+    {}, 1, 50, {}, {}, { 'plan-1': 200 }, { 'cat-1': 150 }, 0, { 'cat-1': 'Food' }));
+  const plan = rowsFor(writes, 'grid_plans', 'plan-1');
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].deleted, false);
+  const category = rowsFor(writes, 'grid_categories', 'cat-1');
+  assert.equal(category.length, 1);
+  assert.equal(category[0].deleted, true);
+});
+
+test('a colliding live row and tombstone below the watermark keep the live winner after repair', async () => {
+  const writes = await capturePushRows(() => service.pushChanges(
+    config, [{ id: 'old-occ', lastModified: 300 }], [], [], {}, 1, 1000, {}, { 'old-occ': 200 }, {}));
+  const rows = rowsFor(writes, 'grid_transactions', 'old-occ');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].deleted, false);
+  assert.ok(rows[0].updated_at > 1000);
+});
+
+test('dropSupersededRows keeps the newest duplicate within and across lists', () => {
+  const live = [{ id: 'a', updated_at: 1 }, { id: 'a', updated_at: 5 }, { id: 'b', updated_at: 2 }];
+  const deletes = [{ id: 'a', updated_at: 3, deleted: true }, { id: 'b', updated_at: 2, deleted: true }];
+  service.dropSupersededRows(live, deletes);
+  assert.deepEqual(live, [{ id: 'a', updated_at: 5 }]);
+  assert.deepEqual(deletes, [{ id: 'b', updated_at: 2, deleted: true }]);
+});
